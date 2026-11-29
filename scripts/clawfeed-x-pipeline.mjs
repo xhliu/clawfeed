@@ -670,6 +670,7 @@ function makeFetchFollowingSearchFn({ pages, query, hours, sliceMinutes, minSlic
       let cursor = null;
       let hasMore = false;
       let pageCount = 0;
+      let oldestMs = Infinity;
       for (let page = 0; page < pagesPerSlice && pageBudget > 0; page += 1) {
         const variables = {
           rawQuery: window.query,
@@ -690,9 +691,17 @@ function makeFetchFollowingSearchFn({ pages, query, hours, sliceMinutes, minSlic
         const instructions = json?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions || [];
         const entries = instructions.flatMap(i => i.entries || []);
         let bottom = null;
+        let pageTweets = 0;
         for (const entry of entries) {
           const c = entry.content || {};
           if (c.entryType === 'TimelineTimelineCursor' && c.cursorType === 'Bottom') bottom = c.value;
+          const r = c.itemContent?.tweet_results?.result;
+          const lg = r?.legacy || r?.tweet?.legacy;
+          if (lg?.id_str) {
+            pageTweets += 1;
+            const at = Date.parse(lg.created_at || '');
+            if (Number.isFinite(at) && at < oldestMs) oldestMs = at;
+          }
           walk(entry, { entryId: entry.entryId || null, query: window.query, windowStart: new Date(window.startMs).toISOString(), windowEnd: new Date(window.endMs).toISOString() });
         }
         pageBudget -= 1;
@@ -705,16 +714,22 @@ function makeFetchFollowingSearchFn({ pages, query, hours, sliceMinutes, minSlic
           cursor:bottom,
           windowStart:new Date(window.startMs).toISOString(),
           windowEnd:new Date(window.endMs).toISOString(),
-          windowMinutes: Math.round(((window.endMs - window.startMs) / 60000) * 100) / 100
+          windowMinutes: Math.round(((window.endMs - window.startMs) / 60000) * 100) / 100,
+          pageTweets
         });
-        hasMore = Boolean(bottom && bottom !== cursor);
+        // A page is full only when it returned tweets; a cursor-only page (0 tweets) means the window is exhausted.
+        hasMore = Boolean(bottom && bottom !== cursor && pageTweets > 0);
         if (!hasMore) break;
         cursor = bottom;
         await sleep(200);
       }
       if (hasMore) {
-        const duration = window.endMs - window.startMs;
-        if (duration > minSliceMs) {
+        // Saturated: the pages read cover [oldestMs, endMs]; step windowEnd back to the oldest tweet seen so the rest
+        // of the window is still searched (halving re-read only the newest end and skipped the older windows).
+        if (Number.isFinite(oldestMs) && oldestMs > window.startMs && oldestMs + 1000 < window.endMs) {
+          saturatedWindows.push({ windowStart:new Date(window.startMs).toISOString(), windowEnd:new Date(window.endMs).toISOString(), pages:pageCount, steppedTo:new Date(oldestMs).toISOString() });
+          windows.unshift(makeWindow(window.startMs, oldestMs + 1000));
+        } else if (window.endMs - window.startMs > minSliceMs && !Number.isFinite(oldestMs)) {
           const mid = Math.floor((window.startMs + window.endMs) / 2);
           saturatedWindows.push({ windowStart:new Date(window.startMs).toISOString(), windowEnd:new Date(window.endMs).toISOString(), pages:pageCount, split:true });
           windows.unshift(makeWindow(mid, window.endMs), makeWindow(window.startMs, mid));
