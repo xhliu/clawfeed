@@ -42,6 +42,10 @@ function parseArgs(argv) {
     else if (a === '--exclude-active-source') args.excludeActiveSource = true;
     else if (a === '--sync-following-pages') args.syncFollowingPages = Number(argv[++i]);
     else if (a === '--artifact') args.artifact = argv[++i];
+    else if (a === '--since') args.since = argv[++i];
+    else if (a === '--until') args.until = argv[++i];
+    else if (a === '--max-calls') args.maxCalls = Number(argv[++i]);
+    else if (a === '--ids-per-call') args.idsPerCall = Number(argv[++i]);
     else if (a === '--file') args.file = argv[++i];
     else if (a === '--json') args.json = true;
     else if (a === '--help' || a === '-h') args.help = true;
@@ -1027,7 +1031,104 @@ async function fetchTweets({ dbPath, userSlug, pages }) {
   };
 }
 
-async function fetchFollowingSearch({ dbPath, userSlug, pages, hours, query, sliceMinutes, minSliceMinutes, pagesPerSlice, batchHours }) {
+// Refresh the like/view counts of stored posts by ID (Jack, Digest topic 2 msg 2164/2165, 2026-11-30: a 1-like post
+// ranked #20 because stored counts were from first sight, minutes after posting, and the window searches that should
+// update them kept getting 429'd). TweetResultsByRestIds takes up to 100 IDs per charged request, so a day's few hundred
+// stored follows posts cost a handful of loads instead of dozens of search pages. It only updates rows already stored.
+function makeRefreshCountsFn({ batches }) {
+  return `async () => {
+    const batches = ${JSON.stringify(batches)};
+    const BEARER_FALLBACK = ${JSON.stringify(X_BEARER_FALLBACK)};
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    if (!/(^|\\.)x\\.com$/.test(location.hostname)) throw new Error('X_TAB_OWNERSHIP_LOST: evaluate outside X');
+    await sleep(800);
+    let bearer = BEARER_FALLBACK;
+    let queryId = null;
+    const srcs = Array.from(document.scripts).map(s => s.src).filter(src => /\\/responsive-web\\/client-web\\/(main|api)\\.[^/]*\\.js$/.test(src));
+    for (const src of srcs) {
+      try {
+        const js = await (await fetch(src, { credentials: 'omit' })).text();
+        const b = js.match(/AAAAAAAAAAAAAAAAAAAAA[^"']+/);
+        if (b) bearer = b[0];
+        const q = js.match(/queryId:"([^"]+)",operationName:"TweetResultsByRestIds"/);
+        if (q) { queryId = q[1]; break; }
+      } catch {}
+    }
+    if (!queryId) return { ok:false, error:'TweetResultsByRestIds queryId not found in client scripts', tweets:[], calls:0 };
+    const ct0 = (document.cookie.match(/(?:^|; )ct0=([^;]+)/)||[])[1] || '';
+    if (!ct0) return { ok:false, error:'missing_ct0_cookie_login_required', tweets:[], calls:0 };
+    const headers = { authorization:'Bearer '+bearer, 'x-csrf-token':ct0, 'x-twitter-active-user':'yes', 'x-twitter-auth-type':'OAuth2Session', 'x-twitter-client-language':'en' };
+    const features = { creator_subscriptions_tweet_preview_api_enabled:true, premium_content_api_read_enabled:false, communities_web_enable_tweet_community_results_fetch:true, c9s_tweet_anatomy_moderator_badge_enabled:true, responsive_web_grok_analyze_button_fetch_trends_enabled:false, responsive_web_grok_analyze_post_followups_enabled:false, responsive_web_jetfuel_frame:false, responsive_web_grok_share_attachment_enabled:true, articles_preview_enabled:true, responsive_web_edit_tweet_api_enabled:true, graphql_is_translatable_rweb_tweet_is_translatable_enabled:true, view_counts_everywhere_api_enabled:true, longform_notetweets_consumption_enabled:true, responsive_web_twitter_article_tweet_consumption_enabled:true, tweet_awards_web_tipping_enabled:false, responsive_web_grok_show_grok_translated_post:false, responsive_web_grok_analysis_button_from_backend:false, creator_subscriptions_quote_tweet_preview_enabled:false, freedom_of_speech_not_reach_fetch_enabled:true, standardized_nudges_misinfo:true, tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled:true, longform_notetweets_rich_text_read_enabled:true, longform_notetweets_inline_media_enabled:true, profile_label_improvements_pcf_label_in_post_enabled:true, rweb_tipjar_consumption_enabled:true, verified_phone_label_enabled:false, responsive_web_grok_image_annotation_enabled:true, responsive_web_graphql_skip_user_profile_image_extensions_enabled:false, responsive_web_graphql_timeline_navigation_enabled:true, responsive_web_enhance_cards_enabled:false };
+    const tweets = [];
+    let calls = 0;
+    for (const ids of batches) {
+      const variables = { tweetIds: ids, includePromotedContent:false, withBirdwatchNotes:false, withVoice:false, withCommunity:false };
+      const url = 'https://x.com/i/api/graphql/' + queryId + '/TweetResultsByRestIds?variables=' + encodeURIComponent(JSON.stringify(variables)) + '&features=' + encodeURIComponent(JSON.stringify(features));
+      const resp = await fetch(url, { credentials:'include', headers });
+      calls += 1;
+      const text = await resp.text();
+      if (!resp.ok) return { ok:false, rateLimited: resp.status === 429, status: resp.status, error: text.slice(0, 300), tweets, calls, queryId };
+      let json; try { json = JSON.parse(text); } catch { return { ok:false, status: resp.status, error:'non-JSON response', tweets, calls, queryId }; }
+      const results = json?.data?.tweetResult || [];
+      for (const item of results) {
+        let r = item?.result;
+        if (r?.__typename === 'TweetWithVisibilityResults') r = r.tweet;
+        const lg = r?.legacy;
+        if (!lg?.id_str) continue;
+        tweets.push({ id: lg.id_str, favoriteCount: lg.favorite_count || 0, retweetCount: lg.retweet_count || 0, replyCount: lg.reply_count || 0, quoteCount: lg.quote_count || 0, viewCount: Number(r.views?.count || 0) || 0, lang: lg.lang || null });
+      }
+      await sleep(400);
+    }
+    return { ok:true, tweets, calls, queryId };
+  }`;
+}
+
+export function selectRefreshIds(db, { since, until, sourceType = 'x_following_search' }) {
+  return db.prepare(`
+    SELECT external_id AS id FROM raw_items
+    WHERE source_type = ? AND datetime(published_at) >= datetime(?) AND datetime(published_at) < datetime(?)
+      AND length(trim(content)) > 0
+    GROUP BY external_id ORDER BY max(datetime(published_at)) DESC
+  `).all(sourceType, since, until).map(r => String(r.id)).filter(id => /^\d+$/.test(id));
+}
+
+export function applyRefreshedCounts(db, tweets, { sourceType = 'x_following_search' } = {}) {
+  const stmt = db.prepare(`
+    UPDATE raw_items SET
+      engagement_json = json_set(COALESCE(engagement_json, '{}'),
+        '$.favoriteCount', ?, '$.retweetCount', ?, '$.replyCount', ?, '$.quoteCount', ?, '$.viewCount', ?,
+        '$.countsRefreshedAt', ?),
+      fetched_at = datetime('now')
+    WHERE source_type = ? AND external_id = ?
+  `);
+  const at = new Date().toISOString();
+  let updated = 0;
+  db.transaction((rows) => {
+    for (const t of rows) updated += stmt.run(t.favoriteCount, t.retweetCount, t.replyCount, t.quoteCount, t.viewCount, at, sourceType, String(t.id)).changes || 0;
+  })(tweets);
+  return updated;
+}
+
+async function refreshCounts({ dbPath, since, until, maxCalls = 8, idsPerCall = 100 }) {
+  if (!Number.isFinite(Date.parse(since)) || !Number.isFinite(Date.parse(until))) throw new Error('refresh-counts needs --since and --until ISO times');
+  const db = getDb(dbPath);
+  const ids = selectRefreshIds(db, { since: new Date(since).toISOString(), until: new Date(until).toISOString() });
+  const per = Math.max(1, Math.min(100, Number(idsPerCall) || 100));
+  const batches = [];
+  for (let i = 0; i < ids.length && batches.length < (Number(maxCalls) || 8); i += per) batches.push(ids.slice(i, i + per));
+  const requested = batches.reduce((n, b) => n + b.length, 0);
+  const base = { since, until, stored: ids.length, requested, unrequested: ids.length - requested };
+  if (!batches.length) return { ok: true, ...base, calls: 0, refreshed: 0, updated: 0, complete: true };
+  prepareOwnXTab();
+  const result = await evaluateOnX(makeRefreshCountsFn({ batches }), { timeoutMs: Math.max(120000, batches.length * 30000), label: 'refresh counts by id' });
+  const tweets = Array.isArray(result?.tweets) ? result.tweets : [];
+  const updated = applyRefreshedCounts(db, tweets);
+  const ok = Boolean(result?.ok);
+  return { ok, ...base, calls: result?.calls || 0, refreshed: tweets.length, updated, complete: ok && requested === ids.length,
+    rateLimited: Boolean(result?.rateLimited || result?.budgetDenied), budgetDenied: Boolean(result?.budgetDenied), status: result?.status || null, error: ok ? null : (result?.error || 'refresh failed'), queryId: result?.queryId || null };
+}
+
+async function fetchFollowingSearch({ dbPath, userSlug, pages, hours, query, sliceMinutes, minSliceMinutes, pagesPerSlice, batchHours, until }) {
   const db = getDb(dbPath);
   const user = getUser(db, userSlug);
   if (!user) throw new Error(`No ClawFeed user found for slug ${userSlug}`);
@@ -1042,7 +1143,8 @@ async function fetchFollowingSearch({ dbPath, userSlug, pages, hours, query, sli
   const batches = [];
   let partialFailures = 0;
   let pageBudget = totalPageBudget;
-  let endMs = Date.now();
+  // --until fills an earlier span (a missed ingest gap) without re-reading the newest posts.
+  let endMs = Number.isFinite(Date.parse(until || '')) ? Math.min(Date.parse(until), Date.now()) : Date.now();
   const cutoffMs = endMs - totalHours * 60 * 60 * 1000;
 
   while (endMs > cutoffMs && pageBudget > 0) {
@@ -1608,8 +1710,12 @@ try {
     const out = await fetchTweets({ ...common, pages: args.pages || 6 });
     console.log(JSON.stringify(out, null, 2));
   } else if (cmd === 'fetch-following') {
-    const out = await fetchFollowingSearch({ ...common, pages: args.pages || 300, hours: args.hours || 30, query: args.query || 'filter:follows', sliceMinutes: args.sliceMinutes || 10, minSliceMinutes: args.minSliceMinutes || 1, pagesPerSlice: args.pagesPerSlice || 2, batchHours: args.batchHours || 1 });
+    const out = await fetchFollowingSearch({ ...common, pages: args.pages || 300, hours: args.hours || 30, query: args.query || 'filter:follows', sliceMinutes: args.sliceMinutes || 10, minSliceMinutes: args.minSliceMinutes || 1, pagesPerSlice: args.pagesPerSlice || 2, batchHours: args.batchHours || 1, until: args.until });
     console.log(JSON.stringify(out, null, 2));
+  } else if (cmd === 'refresh-counts') {
+    const out = await refreshCounts({ ...common, since: args.since, until: args.until, maxCalls: args.maxCalls || 8, idsPerCall: args.idsPerCall || 100 });
+    console.log(JSON.stringify(out, null, 2));
+    if (!out.ok) process.exitCode = 1;
   } else if (cmd === 'sync-following') {
     const out = await syncFollowingSources({ ...common, pages: args.syncFollowingPages || args.pages || 120 });
     console.log(JSON.stringify(out, null, 2));
