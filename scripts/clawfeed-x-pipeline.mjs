@@ -932,13 +932,17 @@ function makeFetchFollowingListFn({ pages, startCursor, seedFollowing, operation
       const instructions = json?.data?.user?.result?.timeline?.timeline?.instructions || [];
       const entries = instructions.flatMap(i => i.entries || []);
       let bottom = null;
+      let userEntries = 0;
       for (const entry of entries) {
         const c = entry.content || {};
         if (c.entryType === 'TimelineTimelineCursor' && c.cursorType === 'Bottom') bottom = c.value;
+        else if (c.entryType !== 'TimelineTimelineCursor') userEntries += 1;
         walk(entry);
       }
       pageSummaries.push({ page, status:resp.status, entries:entries.length, totalFollowing:users.size, cursor:bottom });
-      if (!bottom || bottom === cursor) {
+      // A page with only cursor entries is the end of the list: X keeps handing out a fresh bottom cursor there, so
+      // without this a resumed pass never completed (stuck from 2026-11-25 to 12-20 at 4310 handles, 2026-12-20).
+      if (!bottom || bottom === cursor || userEntries === 0) {
         complete = true;
         break;
       }
