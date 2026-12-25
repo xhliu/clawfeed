@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { meteredEvaluate } from './x-browser-metered-evaluate.mjs';
+import { mergeListRows } from './x-following-merge.mjs';
 
 // Verify makeFetchFollowingListFn embeds the resume cursor and seeds prior handles,
 // and that a resumed pass with no further pages still carries the seed forward.
@@ -16,7 +17,8 @@ const seedFollowing = [
   { handle: '@alpha', screenName: 'alpha', name: 'Alpha', restId: '1' },
   { handle: '@beta', screenName: 'beta', name: 'Beta', restId: '2' },
 ];
-const fn = factory({ pages: 1, startCursor: 'CURSOR-42', seedFollowing });
+const fn = factory({ pages: 1, startCursor: 'CURSOR-42' });
+assert.ok(fn.includes('CURSOR-42'), 'the resume cursor is embedded');
 
 // A stub page that immediately returns "no more pages" (no bottom cursor).
 const context = vm.createContext({
@@ -30,7 +32,7 @@ const out = await meteredEvaluate({
 });
 assert.equal(out.ok, true);
 assert.equal(out.complete, true);            // no further pages, so complete
-assert.equal(out.count, 2);                   // the two seeded handles survive
-const handles = Array.from(out.following || [], (x) => String(x.handle)).sort();
+assert.equal(out.count, 0);                   // the page reports only what it read
+const handles = Array.from(mergeListRows(seedFollowing, out.following), (x) => String(x.handle)).sort();
 assert.strictEqual(JSON.stringify(handles), JSON.stringify(['@alpha', '@beta']));
 console.log('cursor-resume: resume embeds cursor + seeds prior handles and carries them forward');

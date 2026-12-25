@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { meteredEvaluate } from './x-browser-metered-evaluate.mjs';
+import { mergeListRows } from './x-following-merge.mjs';
 
 // The list function keeps each user's bio, location, follower count and verified flag, pages the Followers
 // operation when asked, reads the account's own counts once, and carries profile fields through a resume.
@@ -34,7 +35,7 @@ async function run(fn, responses) {
 
 const mainJs = () => new Response('a="AAAAAAAAAAAAAAAAAAAAAfixturebearer";queryId:"FOLQ",operationName:"Followers";queryId:"OWNQ",operationName:"UserByRestId"', { status: 200 });
 const { out, urls } = await run(
-  factory({ pages: 5, startCursor: null, seedFollowing: [{ handle: '@seeded', screenName: 'seeded', name: 'Seeded', restId: '9', bio: 'kept bio', location: 'Here', followersCount: 7, verified: false }], operation: 'Followers', ownerLookup: true }),
+  factory({ pages: 5, startCursor: null, operation: 'Followers', ownerLookup: true }),
   [mainJs,
     () => new Response(JSON.stringify({ data: { user: { result: { legacy: { followers_count: 12345, friends_count: 3985 } } } } }), { status: 200 }),
     () => new Response(JSON.stringify(page([user('1', 'alice'), user('2', 'bob')], 'C1')), { status: 200 }),
@@ -48,7 +49,7 @@ assert.ok(urls.some((u) => u.includes('/FOLQ/Followers')), 'pages the Followers 
 assert.ok(urls.some((u) => u.includes('/OWNQ/UserByRestId')), 'reads the account counts once');
 const alice = out.following.find((u) => u.screenName === 'alice');
 assert.deepEqual({ bio: alice.bio, location: alice.location, followersCount: alice.followersCount, verified: alice.verified }, { bio: 'bio of alice', location: 'Ohio', followersCount: 42, verified: true });
-const seeded = out.following.find((u) => u.screenName === 'seeded');
+const seeded = mergeListRows([{ handle: '@seeded', screenName: 'seeded', name: 'Seeded', restId: '9', bio: 'kept bio', location: 'Here', followersCount: 7, verified: false }], out.following).find((u) => u.screenName === 'seeded');
 assert.deepEqual({ bio: seeded.bio, location: seeded.location, followersCount: seeded.followersCount }, { bio: 'kept bio', location: 'Here', followersCount: 7 });
 
 // Without a Followers query id the pass refuses instead of paging the wrong operation.

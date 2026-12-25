@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { meteredEvaluate } from './x-browser-metered-evaluate.mjs';
+import { mergeListRows } from './x-following-merge.mjs';
 
 // Stuck tail (2026-12-20): past the last user X returns pages with only Top/Bottom cursor entries and a new bottom
 // cursor each time. The pass must stop there as complete instead of spending its page budget and staying partial.
@@ -20,7 +21,7 @@ const fetchStub = async () => {
   return page([cursorEntry('Top', `t${calls}`), cursorEntry('Bottom', `b${calls}`)]); // cursor-only, new cursor each time
 };
 const seedFollowing = [{ handle: '@alpha', screenName: 'alpha', name: 'Alpha', restId: '1' }];
-const fn = factory({ pages: 20, startCursor: 'RESUME', seedFollowing });
+const fn = factory({ pages: 20, startCursor: 'RESUME' });
 const context = vm.createContext({
   Response, setTimeout: (f) => f(), location: { hostname: 'x.com' },
   document: { scripts: [], cookie: 'ct0=fixture; twid=u%3D123' },
@@ -30,7 +31,7 @@ const out = await meteredEvaluate({ fn, evaluate: async (code) => vm.runInContex
 assert.equal(out.ok, true);
 assert.equal(out.complete, true, 'cursor-only tail page ends the list');
 assert.equal(calls, 2, 'stops at the first cursor-only page instead of spending the budget');
-assert.deepEqual(Array.from(out.following, (x) => x.handle).sort(), ['@alpha', '@gamma']);
+assert.deepEqual(mergeListRows(seedFollowing, out.following).map((x) => x.handle).sort(), ['@alpha', '@gamma']);
 
 // A completed artifact makes the next pass start fresh: no cursor, no seed.
 const fl = source.slice(source.indexOf('async function fetchFollowingList('), source.indexOf('async function syncFollowersProfiles('));

@@ -5,6 +5,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { meteredEvaluate } from './x-browser-metered-evaluate.mjs';
+import { mergeListRows } from './x-following-merge.mjs';
 import { reserveLoad, grantRefusal } from '/Users/aibot/.openclaw/workspace/.clawdbot/lib/x-shared-load-budget.mjs';
 import { acquireXBrowserLock } from './x-browser-lock.mjs';
 
@@ -747,7 +748,7 @@ function makeFetchFollowingSearchFn({ pages, query, hours, sliceMinutes, minSlic
   }`;
 }
 
-function makeFetchFollowingListFn({ pages, startCursor, seedFollowing, operation = 'Following', ownerLookup = false }) {
+function makeFetchFollowingListFn({ pages, startCursor, operation = 'Following', ownerLookup = false }) {
   // operation: 'Following' (default) or 'Followers'. Both keep each user's bio, location, follower count and
   // verified flag (2026-11-24, for first-user scoring). ownerLookup also reads the account's own counts once (one load).
   return `async () => {
@@ -755,7 +756,6 @@ function makeFetchFollowingListFn({ pages, startCursor, seedFollowing, operation
     const OPERATION = ${JSON.stringify(operation === 'Followers' ? 'Followers' : 'Following')};
     const OWNER_LOOKUP = ${ownerLookup ? 'true' : 'false'};
     const resumeCursor = ${JSON.stringify(startCursor || null)};
-    const seedRows = ${JSON.stringify(seedFollowing || [])};
     const BEARER_FALLBACK = ${JSON.stringify(X_BEARER_FALLBACK)};
     const FOLLOWING_QUERY_ID_FALLBACK = ${JSON.stringify(FOLLOWING_QUERY_ID_FALLBACK)};
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -851,21 +851,7 @@ function makeFetchFollowingListFn({ pages, startCursor, seedFollowing, operation
     const pageSummaries = [];
     let cursor = resumeCursor;
     let complete = false;
-    // Resume: pre-populate accumulated handles so a resumed pass carries forward prior pages.
-    for (const row of seedRows) {
-      const handle = '@' + String((row.handle || row.screenName || '')).replace(/^@/, '');
-      if (handle === '@') continue;
-      users.set(handle.toLowerCase(), {
-        handle,
-        screenName: String(row.screenName || row.handle || '').replace(/^@/, ''),
-        name: row.name || row.screenName || '',
-        restId: row.restId || null,
-        bio: row.bio ?? null,
-        location: row.location ?? null,
-        followersCount: row.followersCount ?? null,
-        verified: row.verified ?? null
-      });
-    }
+    // Only this pass's handles: the caller merges them with the saved ones (x-following-merge.mjs).
 
     function addUser(result) {
       if (!result || typeof result !== 'object') return;
@@ -1273,6 +1259,7 @@ async function fetchFollowingList({ pages, resumeArtifact }) {
   // over multiple hourly passes within the shared budget.
   let startCursor = null;
   let seedFollowing = [];
+  let lastPage = null;
   if (!resumeArtifact) resumeArtifact = (process.env.CLAWFEED_FOLLOWING_RESUME_JSON || `${DEFAULT_DB}.following-partial.json`);
   try {
     const prior = JSON.parse(readFileSync(resumeArtifact, 'utf8'));
@@ -1281,16 +1268,20 @@ async function fetchFollowingList({ pages, resumeArtifact }) {
       if (Array.isArray(prior.following) && prior.following.length) seedFollowing = prior.following;
       const pagesArr = Array.isArray(prior.pages) ? prior.pages : [];
       const last = pagesArr[pagesArr.length - 1];
-      if (last && last.cursor) startCursor = last.cursor;
+      if (last && last.cursor) { startCursor = last.cursor; lastPage = last; }
     }
   } catch { /* no prior partial to resume */ }
-  const result = await evaluateOnX(makeFetchFollowingListFn({ pages: pageBudget, startCursor, seedFollowing }), {
+  const pass = await evaluateOnX(makeFetchFollowingListFn({ pages: pageBudget, startCursor }), {
     timeoutMs: Math.max(120000, pageBudget * 2500),
     maxBuffer: 128 * 1024 * 1024,
     label: 'current following sync',
   });
+  const pagesFetched = Array.isArray(pass?.pages) ? pass.pages.length : 0;
+  const following = mergeListRows(seedFollowing, pass?.following);
+  // A pass stopped before its first page keeps the saved cursor, so the next night resumes instead of restarting.
+  const result = pass && { ...pass, following, count: following.length, pagesFetched, pages: pagesFetched ? pass.pages : (lastPage ? [lastPage] : []) };
   if (result?.budgetDenied) return result;
-  if (!result?.ok) throw new Error(`X following list fetch failed: ${JSON.stringify(result || {})}`);
+  if (!result?.ok) throw new Error(`X following list fetch failed: ${JSON.stringify({ ...pass, following: undefined })}`);
   if (!result.complete) throw new Error(`X following list fetch did not complete within ${pageBudget} pages`);
   return result;
 }
@@ -1310,11 +1301,11 @@ async function syncFollowersProfiles({ dbPath, pages, artifact }) {
   const ownerKnown = Boolean(prior && prior.owner && Number.isFinite(prior.owner.followersCount));
   prepareOwnXTab();
   const pageBudget = Number(pages) || 64;
-  const result = await evaluateOnX(makeFetchFollowingListFn({ pages: pageBudget, startCursor, seedFollowing: seed, operation: 'Followers', ownerLookup: !ownerKnown }), {
+  const result = await evaluateOnX(makeFetchFollowingListFn({ pages: pageBudget, startCursor, operation: 'Followers', ownerLookup: !ownerKnown }), {
     timeoutMs: Math.max(120000, pageBudget * 2500), maxBuffer: 128 * 1024 * 1024, label: 'followers profiles',
   });
   const owner = ownerKnown ? prior.owner : (result?.owner || (prior && prior.owner) || null);
-  const users = Array.isArray(result?.following) && result.following.length ? result.following : seed;
+  const users = mergeListRows(seed, result?.following);
   const newPages = Array.isArray(result?.pages) ? result.pages : [];
   const complete = result?.ok === true && result.complete === true;
   const out = { account:'bruceonbitcoin', operation:'Followers', complete, owner, observedAt:new Date().toISOString(),
@@ -1336,7 +1327,7 @@ async function syncFollowingSources({ dbPath, userSlug, pages }) {
     const artifact = `${dbPath || DEFAULT_DB}.following-partial.json`;
     writeFileSync(artifact+'.tmp',JSON.stringify({...result,complete:false,observedAt:new Date().toISOString()},null,2)+'\n',{mode:0o600});
     renameSync(artifact+'.tmp',artifact);
-    return {ok:false,complete:false,budgetDenied:Boolean(result.budgetDenied),fetched:result.following?.length||0,artifact,error:result.error||'Incomplete following coverage; subscriptions unchanged'};
+    return {ok:false,complete:false,budgetDenied:Boolean(result.budgetDenied),fetched:result.following?.length||0,pagesFetched:result.pagesFetched??null,artifact,error:result.error||'Incomplete following coverage; subscriptions unchanged'};
   }
   {
     const artifact = `${dbPath || DEFAULT_DB}.following-partial.json`;
